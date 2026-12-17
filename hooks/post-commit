@@ -1,0 +1,5 @@
+#!/bin/sh
+# Global post-commit hook: record the activity, then run the repo's own hook.
+here=$(cd "$(dirname "$0")" && pwd)
+sh "$here/../lib/record.sh" || true
+exec "$here/_forward-post-commit" "$@"
