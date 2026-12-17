@@ -18,32 +18,35 @@ Local state lives in `~/.commit-activity-sync/`. The `seen` file there holds sal
 ## Setup
 
 1. Create a **private** repo on GitHub to act as the mirror, for example `activity-mirror`. It can be empty.
-2. On GitHub, open Settings → Profile → Contributions and turn on **Include private contributions on my profile**.
-3. On each machine:
+2. Create a **fine-grained personal access token** (GitHub → Settings → Developer settings → Fine-grained tokens):
+   - Repository access: **Only select repositories** → the mirror repo.
+   - Permissions: **Contents: Read and write**. Nothing else.
+3. On GitHub, open Settings → Profile → Contributions and turn on **Include private contributions on my profile**.
+4. On each machine:
 
    ```sh
    git clone git@github.com:Arskan17/commit-activity-sync.git
-   sh commit-activity-sync/install.sh [--token <access-token>] git@github.com:<you>/activity-mirror.git <github-email> [more-github-emails...]
+   sh commit-activity-sync/install.sh --token <github_pat_...> https://github.com/<you>/activity-mirror <github-email> [more-github-emails...]
    ```
 
    - `<github-email>` must be linked to your GitHub account (your `…@users.noreply.github.com` address works). Mirror commits are authored with it.
    - List any further emails linked to your GitHub account after it; see "What is skipped".
 
-The clone can be deleted afterwards; the installer copies what it needs. Re-running the installer is safe.
+The clone can be deleted afterwards; the installer copies what it needs. Re-running the installer is safe, and is how you replace an expired token.
 
-The machine needs push access to the mirror without a prompt, because pushing happens in the background. Either rely on an SSH key or credential helper already on the machine, or pass an access token.
+### What the installer accepts
 
-### Using an access token
+The installer refuses anything else, and installs nothing when it refuses:
 
-```sh
-sh commit-activity-sync/install.sh --token <access-token> git@github.com:<you>/activity-mirror.git <github-email>
-```
+- **A fine-grained token only.** It must start with `github_pat_`. Classic tokens (`ghp_…`) are rejected, and there is no SSH-key or credential-helper fallback, because neither can be limited to one repo.
+- **One repo on github.com only.** The mirror must be given as `https://github.com/<owner>/<repo>` (the `git@github.com:<owner>/<repo>` form is accepted and converted). Other hosts and local paths are rejected.
 
-- Use a fine-grained token limited to the mirror repo, with **Contents: Read and write** and nothing else.
-- The token is stored in `~/.commit-activity-sync/token`, readable only by you, and is used for the mirror clone only. It is not written to any git config and your other repos never see it.
-- An SSH-style mirror address is switched to its `https://` form, because tokens only work over HTTPS.
-- To keep the token out of your shell history, pass it as `COMMIT_ACTIVITY_SYNC_TOKEN=<access-token>` in the environment instead of `--token`.
-- To replace an expired token, re-run the installer with the new one.
+### How the token is handled
+
+- It is stored in `~/.commit-activity-sync/token`, readable only by you, and is not written to any git config.
+- Only the mirror clone uses it, and only for the mirror repo's exact address. Git is not offered the token for any other repo or host, and your other repos never see it.
+- To keep it out of your shell history, pass it as `COMMIT_ACTIVITY_SYNC_TOKEN=<github_pat_...>` in the environment instead of `--token`.
+- The installer cannot check how the token is scoped on GitHub's side; limiting it to the mirror repo in step 2 is up to you.
 
 ## How it behaves
 

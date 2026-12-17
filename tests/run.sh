@@ -9,6 +9,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 EMPTY_TREE=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 LINKED=me@example.com
+TOKEN=github_pat_TESTTOKEN123
+URL=https://github.com/acct/mirror.git
 passed=0
 failed=0
 
@@ -34,8 +36,17 @@ machine() { # machine <name>: switch to (and create if needed) a fake HOME
     git config --global user.name Dev
     git config --global user.email dev@work.example
     git config --global init.defaultBranch main
+    # stand-in for GitHub: the mirror address resolves to the local bare repo
+    git config --global url."$T/".insteadOf https://github.com/acct/
   fi
   STATE=$HOME/.commit-activity-sync
+}
+
+install() { sh "$ROOT/install.sh" --token "$TOKEN" "$URL" "$LINKED" >/dev/null 2>&1; }
+
+offered_password() { # offered_password <host> <path>: what git would send there
+  printf 'protocol=https\nhost=%s\npath=%s\n\n' "$1" "$2" |
+    GIT_TERMINAL_PROMPT=0 git -C "$STATE/mirror" credential fill 2>/dev/null | grep '^password='
 }
 
 begin() { # begin <case name>: fresh mirror + one installed machine
@@ -45,7 +56,7 @@ begin() { # begin <case name>: fresh mirror + one installed machine
   BARE=$T/mirror.git
   git init -q --bare -b main "$BARE"
   machine a
-  sh "$ROOT/install.sh" "$BARE" "$LINKED" >/dev/null 2>&1
+  install
 }
 
 settle() { # wait for the background worker to finish
@@ -209,7 +220,7 @@ git -C "$STATE/mirror" remote set-url origin "$T/nowhere.git"
 GIT_AUTHOR_DATE='2024-02-01T08:00:00+00:00' commit a.txt
 settle
 machine b
-sh "$ROOT/install.sh" "$BARE" "$LINKED" >/dev/null 2>&1
+install
 repo work-b
 GIT_AUTHOR_DATE='2024-02-02T08:00:00+00:00' commit a.txt
 settle
@@ -230,57 +241,92 @@ machine seed
 git clone -q "$BARE" "$T/seedclone" 2>/dev/null
 ( cd "$T/seedclone" && echo hi >README.md && git add README.md && git commit -q -m init && git push -q origin HEAD:main ) >/dev/null 2>&1
 machine c
-sh "$ROOT/install.sh" "$BARE" "$LINKED" >/dev/null 2>&1
+install
 repo work
 commit a.txt
 settle
 check "added on top of existing history" 2 "$(remote_count)"
 
-begin token_install
-machine tok
-sh "$ROOT/install.sh" --token s3cr3t-token "$BARE" "$LINKED" >/dev/null 2>&1
-check "install with token succeeds" 0 "$?"
+begin token_is_stored_privately
 check "token file is private" 600 "$(stat -f %Lp "$STATE/token" 2>/dev/null || stat -c %a "$STATE/token" 2>/dev/null)"
-check "git gets the token for the mirror" password=s3cr3t-token \
-  "$(printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 git -C "$STATE/mirror" credential fill 2>/dev/null | grep '^password=')"
-check "token not in config files" 0 "$(cat "$STATE/config" "$STATE/mirror/.git/config" "$HOME/.gitconfig" | grep -c s3cr3t)"
+check "token not in config files" 0 "$(cat "$STATE/config" "$STATE/mirror/.git/config" "$HOME/.gitconfig" | grep -c "$TOKEN")"
 repo work
 commit a.txt
 settle
-check "still records" 1 "$(remote_count)"
-check "token not in mirror history" 0 "$(git --git-dir="$BARE" log --all --format=fuller | grep -c s3cr3t)"
+check "token not in mirror history" 0 "$(git --git-dir="$BARE" log --all --format=fuller | grep -c github_pat)"
+
+begin token_only_offered_for_the_mirror_repo
+check "offered for the mirror repo" "password=$TOKEN" "$(offered_password github.com acct/mirror.git)"
+check "not offered for another repo" "" "$(offered_password github.com acct/other.git)"
+check "not offered for another owner" "" "$(offered_password github.com someone/mirror.git)"
+check "not offered for another host" "" "$(offered_password gitlab.com acct/mirror.git)"
+
+begin token_ready_before_first_clone
+# the first clone is the first thing that needs the token, so git must already
+# be offered it at that moment; a wrapper around git checks exactly then
+machine first
+real_git=$(command -v git)
+mkdir "$T/bin"
+cat >"$T/bin/git" <<WRAPPER
+#!/bin/sh
+case " \$* " in *" clone "*)
+  printf 'protocol=https\nhost=github.com\npath=acct/mirror.git\n\n' |
+    sh "\$HOME/.commit-activity-sync/lib/credential.sh" get >"$T/at-clone" 2>&1 ;;
+esac
+exec "$real_git" "\$@"
+WRAPPER
+chmod +x "$T/bin/git"
+PATH="$T/bin:$PATH" sh "$ROOT/install.sh" --token "$TOKEN" "$URL" "$LINKED" >/dev/null 2>&1
+check "token offered at clone time" "password=$TOKEN" "$(grep '^password=' "$T/at-clone" 2>/dev/null)"
 
 begin token_from_environment
-machine tok
-COMMIT_ACTIVITY_SYNC_TOKEN=env-token sh "$ROOT/install.sh" "$BARE" "$LINKED" >/dev/null 2>&1
-check "token stored from env" env-token "$(cat "$STATE/token" 2>/dev/null)"
+machine env
+COMMIT_ACTIVITY_SYNC_TOKEN=github_pat_FROMENV sh "$ROOT/install.sh" "$URL" "$LINKED" >/dev/null 2>&1
+check "token stored from env" github_pat_FROMENV "$(cat "$STATE/token" 2>/dev/null)"
 
-begin token_switches_ssh_url_to_https
-machine tok
-git config --global url."$T/".insteadOf https://github.com/
-sh "$ROOT/install.sh" --token t0k git@github.com:mirror.git "$LINKED" >/dev/null 2>&1
+begin ssh_address_becomes_https
+machine ssh
+sh "$ROOT/install.sh" --token "$TOKEN" git@github.com:acct/mirror.git "$LINKED" >/dev/null 2>&1
 check "install succeeds" 0 "$?"
-check "origin uses https so the token applies" https://github.com/mirror.git "$(git -C "$STATE/mirror" config remote.origin.url)"
+check "origin uses https" "$URL" "$(git -C "$STATE/mirror" config remote.origin.url)"
 
-begin token_added_on_reinstall
-sh "$ROOT/install.sh" --token later-token "$BARE" "$LINKED" >/dev/null 2>&1
-check "existing mirror clone gets the token" password=later-token \
-  "$(printf 'protocol=https\nhost=github.com\n\n' | GIT_TERMINAL_PROMPT=0 git -C "$STATE/mirror" credential fill 2>/dev/null | grep '^password=')"
+begin reinstall_replaces_token
+sh "$ROOT/install.sh" --token github_pat_ROTATED "$URL" "$LINKED" >/dev/null 2>&1
+check "new token is offered" password=github_pat_ROTATED "$(offered_password github.com acct/mirror.git)"
 
-begin no_token_leaves_credentials_alone
-check "no token file" no "$([ -e "$STATE/token" ] && echo yes || echo no)"
-check "no credential helper set" "" "$(git -C "$STATE/mirror" config --local --get-all credential.helper)"
+begin install_requires_a_token
+machine none
+sh "$ROOT/install.sh" "$URL" "$LINKED" >/dev/null 2>&1
+check "refused without a token" 2 "$?"
+check "nothing installed" "" "$(git config --global core.hooksPath)"
+
+begin install_requires_a_fine_grained_token
+machine classic
+sh "$ROOT/install.sh" --token ghp_classicTokenValue "$URL" "$LINKED" >/dev/null 2>&1
+check "classic token refused" 2 "$?"
+check "nothing installed" "" "$(git config --global core.hooksPath)"
+check "refused token not kept" no "$([ -e "$STATE/token" ] && echo yes || echo no)"
+
+begin install_requires_a_github_repo
+machine other
+sh "$ROOT/install.sh" --token "$TOKEN" https://gitlab.com/acct/mirror.git "$LINKED" >/dev/null 2>&1
+check "other host refused" 2 "$?"
+sh "$ROOT/install.sh" --token "$TOKEN" "$BARE" "$LINKED" >/dev/null 2>&1
+check "local path refused" 2 "$?"
+sh "$ROOT/install.sh" --token "$TOKEN" https://github.com/acct "$LINKED" >/dev/null 2>&1
+check "address without a repo refused" 2 "$?"
+check "nothing installed" "" "$(git config --global core.hooksPath)"
 
 begin install_refuses_foreign_hookspath
 machine fresh
 git config --global core.hooksPath /somewhere/else
-sh "$ROOT/install.sh" "$BARE" "$LINKED" >/dev/null 2>&1
+install
 check "install exits non-zero" 1 "$?"
 check "hooksPath untouched" /somewhere/else "$(git config --global core.hooksPath)"
 
 begin install_is_idempotent
 salt=$(grep SALT "$STATE/config")
-sh "$ROOT/install.sh" "$BARE" "$LINKED" >/dev/null 2>&1
+install
 check "second install succeeds" 0 "$?"
 check "salt kept" "$salt" "$(grep SALT "$STATE/config")"
 
@@ -291,7 +337,7 @@ check "state kept by default" yes "$([ -d "$STATE" ] && echo yes || echo no)"
 repo work
 commit a.txt
 check "no longer recorded" 0 "$(remote_count)"
-sh "$ROOT/install.sh" "$BARE" "$LINKED" >/dev/null 2>&1
+install
 sh "$ROOT/uninstall.sh" --purge >/dev/null 2>&1
 check "purge removes state" no "$([ -d "$STATE" ] && echo yes || echo no)"
 
